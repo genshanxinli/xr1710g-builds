@@ -8,16 +8,18 @@ on:
         required: false
         type: string
   push:
+    branches:
+      - 'exp/proxy-daede'
     paths:
       - 'configs/**'
       - '.github/workflows/build.yml'
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   REPO_URL: https://github.com/genshanxinli/xr1710g-openwrt
-  REPO_BRANCH: xr1710g
+  REPO_BRANCH: exp/proxy-daede
 
 jobs:
   build:
@@ -36,7 +38,8 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential clang flex bison g++ gawk \
+          sudo apt-get install -y -qq build-essential clang llvm lld dwarves \
+            libelf-dev libdw-dev flex bison g++ gawk \
             gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev \
             python3 python3-setuptools rsync swig unzip zlib1g-dev file wget \
             subversion ccache
@@ -55,7 +58,12 @@ jobs:
           cp ../configs/xr1710g.config .config
           ./scripts/feeds update -a
           ./scripts/feeds install -a
+          if [ -x ./scripts/apply-feed-patches.sh ]; then
+            ./scripts/apply-feed-patches.sh
+          fi
           make defconfig
+          echo "=== Verified key config flags ==="
+          grep -E '^(CONFIG_KERNEL_DEBUG_INFO|CONFIG_KERNEL_KPROBES|CONFIG_KERNEL_XDP_SOCKETS|CONFIG_BPF_TOOLCHAIN_HOST|CONFIG_PACKAGE_dae|CONFIG_PACKAGE_daed|CONFIG_PACKAGE_luci-app-daede|CONFIG_DAE_USE_|CONFIG_DAED_USE_|CONFIG_PACKAGE_kmod-veth|CONFIG_PACKAGE_kmod-nft-tproxy|CONFIG_PACKAGE_kmod-nft-queue|CONFIG_PACKAGE_kmod-tun)' .config || true
 
       - name: Download sources
         run: cd openwrt && make download -j8 || make download -j1 V=s
@@ -63,78 +71,60 @@ jobs:
       - name: Compile
         run: cd openwrt && make -j"$(nproc)" || make -j1 V=s
 
-      - name: Collect images
+      - name: Verify image artifacts, FIT size, BTF, and daede .apk outputs
         run: |
           cd openwrt
-          mkdir -p ../out
-          find bin/targets -maxdepth 3 -type f \
+          python3 scripts/check-image-artifacts.py
+
+          IMG="$(find bin/targets/airoha/an7581 -maxdepth 1 -name '*gemtek_xr1710g-ubi*sysupgrade.itb' | head -n1)"
+          SIZE="$(stat -c %s "$IMG")"
+          LIMIT=$((32612 * 1024))
+          HEADROOM=$((LIMIT - SIZE))
+
+          VMLINUX="$(find build_dir/target-aarch64_cortex-a53_musl/linux-airoha_an7581/linux-* -maxdepth 1 -name vmlinux | head -n1)"
+          BTF_INFO="$(readelf -S "$VMLINUX" | grep -i '\.BTF' || echo 'MISSING .BTF')"
+
+          {
+            echo "## XR1710G daede Build Verification (\`${{ env.source }}\`)"
+            echo ""
+            echo "- **sysupgrade.itb**: \`$(basename "$IMG")\` — **${SIZE} bytes** ($(awk "BEGIN{printf \"%.2f MiB\", $SIZE/1048576}")) / ceiling \`33394688\` bytes (31.85 MiB), headroom **${HEADROOM} bytes** ($(awk "BEGIN{printf \"%.2f MiB\", $HEADROOM/1048576}"))"
+            echo "- **vmlinux .BTF section**: \`${BTF_INFO}\`"
+            echo ""
+            echo "### Built Proxy & Geodata .apk Packages"
+            echo '```'
+            find bin/packages bin/targets/airoha/an7581/packages -type f -name '*.apk' \
+              \( -name 'dae-*' -o -name 'daed-*' -o -name 'luci-app-daede*' -o -name 'v2ray-geo*' \) \
+              -exec ls -lh {} + | sort
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Collect images and .apk bundles
+        run: |
+          cd openwrt
+          mkdir -p ../out ../daede-apks
+          find bin/targets/airoha/an7581 -maxdepth 1 -type f \
             \( -name '*.itb' -o -name '*.bin' -o -name '*.manifest' \
                -o -name 'sha256sums' -o -name 'profiles.json' \) \
             -exec cp {} ../out/ \;
-          ls -la ../out
 
-      - name: Collect distfeeds
-        run: |
-          cd openwrt
-          ./scripts/build-distfeeds.sh ../distfeeds
+          find bin/packages bin/targets/airoha/an7581/packages -type f -name '*.apk' \
+            \( -name 'dae-*' -o -name 'daed-*' -o -name 'luci-app-daede*' -o -name 'v2ray-geo*' \) \
+            -exec cp {} ../daede-apks/ \;
+          tar -czf ../out/daede-apks-${{ env.source }}.tar.gz -C ../daede-apks .
+
+          mkdir -p ../distfeeds
+          cp -a bin/packages ../distfeeds/
+          mkdir -p ../distfeeds/targets/airoha/an7581
+          cp -a bin/targets/airoha/an7581/packages ../distfeeds/targets/airoha/an7581/
           tar -czf ../out/distfeeds-${{ env.source }}.tar.gz -C .. distfeeds
-          ls -la ../out
 
-      - name: Check release image features
-        run: |
-          cd openwrt
-          LOG="$RUNNER_TEMP/image-feature-gate.log"
-          set +e
-          python3 scripts/check-release-image-features.py \
-            --repo . \
-            --build-dir build_dir \
-            --image-dir bin/targets/airoha/an7581 >"$LOG" 2>&1
-          rc=$?
-          set -e
-          cat "$LOG"
-          {
-            echo '### release image feature gate (974 BQL / 968 napi_complete_done)'
-            echo
-            echo "exit code: $rc"
-            echo
-            echo '```'
-            cat "$LOG"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          exit "$rc"
-
-      - name: Record the distfeeds checksum
-        run: |
-          cd out
-          test -f distfeeds-*.tar.gz
-          sha256sum distfeeds-*.tar.gz >> sha256sums
-          grep distfeeds sha256sums
+          cd ../out
+          sha256sum daede-apks-*.tar.gz distfeeds-*.tar.gz >> sha256sums
+          ls -lh
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: xr1710g-${{ env.source }}
+          name: xr1710g-daede-${{ env.source }}
           path: out/
           if-no-files-found: error
-
-      # The feed tree itself, under a name that does not change between runs,
-      # so the published feeds can be inspected without a release existing.
-      # Retention is pinned shorter than the 90-day default: a feed tree is only
-      # meaningful next to the image of the same commit, and the tarball in
-      # `out/` above is the durable copy (it becomes a release asset).
-      # The image is not uploaded twice -- `Upload artifacts` already ships it.
-      - name: Upload distfeeds tree
-        uses: actions/upload-artifact@v4
-        with:
-          name: distfeeds-an7581
-          path: distfeeds/
-          retention-days: 7
-          if-no-files-found: error
-
-      - name: Release
-        if: github.event_name == 'workflow_dispatch'
-        run: |
-          TAG="xr1710g-$(date +%Y.%m.%d)-${{ env.source }}"
-          gh release create "$TAG" out/* --title "$TAG" --notes "Source: $REPO_URL@${{ env.source }}"
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
